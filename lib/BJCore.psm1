@@ -9,11 +9,68 @@
 #>
 
 $script:BJRoot     = Split-Path -Parent $PSScriptRoot
-$script:BJDataDir  = Join-Path $script:BJRoot 'data'
+# 允许用环境变量把数据目录挪走（自检 / CI 用它做隔离，不碰你真实的索引）
+$script:BJDataDir  = if ($env:BJ_DATA_DIR) { $env:BJ_DATA_DIR } else { Join-Path $script:BJRoot 'data' }
 $script:BJIndex    = Join-Path $script:BJDataDir 'index.json'
 $script:BJSettings = Join-Path $script:BJDataDir 'settings.json'
 $script:BJStream   = 'BJ.meta'
 $script:BJSidecar  = '.bj-folder-meta.json'
+$script:BJPinyinFile = Join-Path $PSScriptRoot 'pinyin-initials.txt'
+$script:BJPinyinTable = $null
+$script:BJLockFile = Join-Path $script:BJDataDir 'index.lock'
+$script:BJLockDepth = 0
+
+# ---------------------------------------------------------------- 拼音首字母
+
+function Get-BJPinyinInitials {
+    <#  “修图主力” -> “xtzl”。表为 lib\pinyin-initials.txt，缺失时静默降级  #>
+    param([string]$Text)
+    if (-not $Text) { return '' }
+    if ($null -eq $script:BJPinyinTable) {
+        $script:BJPinyinTable = ''
+        try { $script:BJPinyinTable = [System.IO.File]::ReadAllText($script:BJPinyinFile) } catch { }
+    }
+    if (-not $script:BJPinyinTable) { return '' }
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($ch in $Text.ToCharArray()) {
+        $cp = [int]$ch
+        if ($cp -ge 0x4E00 -and $cp -le 0x9FFF) {
+            $c = $script:BJPinyinTable[$cp - 0x4E00]
+            if ($c -and $c -ne ' ') { [void]$sb.Append($c) }
+        }
+    }
+    return $sb.ToString()
+}
+
+# ---------------------------------------------------------------- 索引锁
+
+function Invoke-BJLocked {
+    <#  独占锁 index.lock：多个实例同时改索引时不会互相覆盖；可重入  #>
+    param([Parameter(Mandatory)][scriptblock]$Action)
+    if ($script:BJLockDepth -gt 0) {
+        $script:BJLockDepth++
+        try { return (& $Action) } finally { $script:BJLockDepth-- }
+    }
+    $handle = $null
+    $deadline = (Get-Date).AddSeconds(8)
+    while ($true) {
+        try {
+            $handle = [System.IO.File]::Open($script:BJLockFile, [System.IO.FileMode]::OpenOrCreate,
+                [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+            break
+        }
+        catch {
+            if ((Get-Date) -gt $deadline) { throw "索引正被另一个实例占用，请稍后重试（$script:BJLockFile）" }
+            Start-Sleep -Milliseconds 120
+        }
+    }
+    $script:BJLockDepth = 1
+    try { return (& $Action) }
+    finally {
+        $script:BJLockDepth = 0
+        try { $handle.Dispose() } catch { }
+    }
+}
 
 function Initialize-BJ {
     if (-not (Test-Path -LiteralPath $script:BJDataDir)) {
@@ -233,22 +290,24 @@ function Get-BJIndexMap {
 
 function Save-BJIndexMap {
     param([hashtable]$Map)
-    $entries = New-Object 'System.Collections.Generic.List[object]'
-    foreach ($k in ($Map.Keys | Sort-Object)) {
-        $v = $Map[$k]
-        $entries.Add([pscustomobject]@{
-                path    = $k
-                name    = $v.name
-                note    = $v.note
-                tags    = @($v.tags)
-                updated = $v.updated
-                source  = $v.source
-            }) | Out-Null
-    }
-    $obj = [ordered]@{ version = 1; entries = $entries.ToArray() }
-    $tmp = $script:BJIndex + '.tmp'
-    ($obj | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $tmp -Encoding UTF8
-    Move-Item -LiteralPath $tmp -Destination $script:BJIndex -Force
+    Invoke-BJLocked {
+        $entries = New-Object 'System.Collections.Generic.List[object]'
+        foreach ($k in ($Map.Keys | Sort-Object)) {
+            $v = $Map[$k]
+            $entries.Add([pscustomobject]@{
+                    path    = $k
+                    name    = $v.name
+                    note    = $v.note
+                    tags    = @($v.tags)
+                    updated = $v.updated
+                    source  = $v.source
+                }) | Out-Null
+        }
+        $obj = [ordered]@{ version = 2; entries = $entries.ToArray() }
+        $tmp = $script:BJIndex + '.' + $PID + '.tmp'
+        ($obj | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $tmp -Encoding UTF8
+        Move-Item -LiteralPath $tmp -Destination $script:BJIndex -Force
+    } | Out-Null
 }
 
 function Update-BJIndexEntry {
@@ -258,54 +317,141 @@ function Update-BJIndexEntry {
         [string[]]$Tags,
         [string]$Source
     )
-    $map = Get-BJIndexMap
-    $key = $Folder.TrimEnd('\')
-    $name = Split-Path -Path $key -Leaf
-    $map[$key] = [pscustomobject]@{
-        path    = $key
-        name    = $name
-        note    = [string]$Note
-        tags    = @($Tags)
-        updated = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz')
-        source  = $Source
-    }
-    Save-BJIndexMap -Map $map
+    Invoke-BJLocked {
+        $map = Get-BJIndexMap
+        $key = $Folder.TrimEnd('\')
+        $name = Split-Path -Path $key -Leaf
+        $map[$key] = [pscustomobject]@{
+            path    = $key
+            name    = $name
+            note    = [string]$Note
+            tags    = @($Tags)
+            updated = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz')
+            source  = $Source
+        }
+        Save-BJIndexMap -Map $map
+    } | Out-Null
 }
 
 function Remove-BJIndexEntry {
     param([Parameter(Mandatory)][string]$Folder)
-    $map = Get-BJIndexMap
-    $key = $Folder.TrimEnd('\')
-    if ($map.ContainsKey($key)) {
-        $map.Remove($key)
-        Save-BJIndexMap -Map $map
-        return $true
+    return (Invoke-BJLocked {
+            $map = Get-BJIndexMap
+            $key = $Folder.TrimEnd('\')
+            if ($map.ContainsKey($key)) {
+                $map.Remove($key)
+                Save-BJIndexMap -Map $map
+                return $true
+            }
+            return $false
+        })
+}
+
+function ConvertTo-BJPattern {
+    param([string]$Text)
+    $p = [regex]::Escape($Text).Replace('\*', '.*')
+    return ('(?i)' + $p)
+}
+
+function Test-BJTermMatch {
+    <#  单个查询词是否命中一条索引  #>
+    param($Entry, [string]$Term)
+    $t = $Term.Trim()
+    if (-not $t) { return $true }
+
+    if ($t -match '^(is|has):(.+)$') {
+        $kind = $Matches[1].ToLower()
+        $val = $Matches[2].ToLower()
+        if ($kind -eq 'is') {
+            if ($val -eq 'missing') { return (-not (Test-Path -LiteralPath $Entry.path)) }
+            if ($val -eq 'untagged') { return (@($Entry.tags).Count -eq 0) }
+            if ($val -eq 'noted') { return [bool]$Entry.note }
+            return $false
+        }
+        if ($val -eq 'note') { return [bool]$Entry.note }
+        if ($val -eq 'tag') { return (@($Entry.tags).Count -gt 0) }
+        return $false
+    }
+
+    if ($t.StartsWith('#')) {
+        $q = $t.Substring(1)
+        if (-not $q) { return (@($Entry.tags).Count -gt 0) }
+        foreach ($tag in @($Entry.tags)) {
+            if ($tag -and $tag.ToLower().Contains($q.ToLower())) { return $true }
+        }
+        return $false
+    }
+
+    $hay = (@($Entry.name, $Entry.note, $Entry.path) + @($Entry.tags)) -join "`n"
+    if ($hay -match (ConvertTo-BJPattern $t)) { return $true }
+
+    # 纯字母查询额外匹配中文拼音首字母：xt -> 修图
+    if ($t -match '^[a-zA-Z]+$') {
+        $ini = Get-BJPinyinInitials -Text ($Entry.name + $Entry.note + (@($Entry.tags) -join ''))
+        if ($ini -and $ini.ToLower().Contains($t.ToLower())) { return $true }
     }
     return $false
 }
 
 function Search-BJIndex {
+    <#  检索语法：
+          #标签 / tag:标签        标签包含
+          A B                    A 且 B（空格即 AND）
+          A OR B                 或
+          NOT x / -x             排除
+          *                      通配（如 Photo*）
+          is:missing / is:untagged / is:noted / has:note / has:tag
+          纯字母                  同时匹配中文拼音首字母（xt -> 修图主力）
+        引号 "多词短语" 按整体匹配。  #>
     param([string]$Query = '', [switch]$OnlyMissing)
     $map = Get-BJIndexMap
     $list = New-Object 'System.Collections.Generic.List[object]'
-    $q = if ($Query) { $Query.Trim() } else { '' }
-    $tagQ = $null
-    if ($q -match '^(#|tag:)(.+)$') { $tagQ = $Matches[2].Trim(); $q = '' }
+
+    $tokens = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($m in [regex]::Matches([string]$Query, '"([^"]*)"|(\S+)')) {
+        if ($m.Groups[1].Success) { $tokens.Add($m.Groups[1].Value) } else { $tokens.Add($m.Groups[2].Value) }
+    }
+    if ($tokens.Count -eq 0) { $tokens.Add('') }
+
+    $groups = New-Object 'System.Collections.Generic.List[object]'
+    $cur = New-Object 'System.Collections.Generic.List[object]'
+    $neg = $false
+    foreach ($tk in $tokens) {
+        $u = $tk.ToUpper()
+        if ($u -eq 'OR' -or $u -eq '|') {
+            if ($cur.Count -gt 0) { $groups.Add($cur.ToArray()); $cur.Clear() }
+            $neg = $false
+            continue
+        }
+        if ($u -eq 'AND') { continue }
+        if ($u -eq 'NOT') { $neg = $true; continue }
+        if ($tk.Length -gt 1 -and $tk.StartsWith('-')) {
+            $cur.Add([pscustomobject]@{ Text = $tk.Substring(1); Neg = (-not $neg) })
+            $neg = $false
+            continue
+        }
+        $cur.Add([pscustomobject]@{ Text = $tk; Neg = $neg })
+        $neg = $false
+    }
+    if ($cur.Count -gt 0) { $groups.Add($cur.ToArray()) }
 
     foreach ($k in ($map.Keys | Sort-Object)) {
         $e = $map[$k]
-        $hit = $true
-        if ($tagQ) {
-            $hit = $false
-            foreach ($t in @($e.tags)) { if ($t -and $t.ToLower().Contains($tagQ.ToLower())) { $hit = $true; break } }
-        }
-        elseif ($q) {
-            $hay = (@($e.name, $e.note, $e.path) + @($e.tags)) -join ' '
-            $hit = $hay.ToLower().Contains($q.ToLower())
-        }
-        if (-not $hit) { continue }
         $exists = Test-Path -LiteralPath $k
         if ($OnlyMissing -and $exists) { continue }
+
+        $hit = $false
+        foreach ($g in $groups) {
+            $all = $true
+            foreach ($term in $g) {
+                $r = Test-BJTermMatch -Entry $e -Term $term.Text
+                if ($term.Neg) { $r = (-not $r) }
+                if (-not $r) { $all = $false; break }
+            }
+            if ($all) { $hit = $true; break }
+        }
+        if (-not $hit) { continue }
+
         $list.Add([pscustomobject]@{
                 Path   = $k
                 Name   = $e.name
@@ -316,6 +462,151 @@ function Search-BJIndex {
             }) | Out-Null
     }
     return $list.ToArray()
+}
+
+# ---------------------------------------------------------------- 健康校验
+
+function Test-BJIndexHealth {
+    <#  校验索引与磁盘是否一致：路径失效 / desktop.ini 丢失 / 属性被清 / 元数据流丢失  #>
+    $map = Get-BJIndexMap
+    $stat = [ordered]@{ Total = $map.Count; Ok = 0; Missing = 0; NoIni = 0; BadAttr = 0; NoAds = 0; Items = @() }
+    $items = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($k in ($map.Keys | Sort-Object)) {
+        $e = $map[$k]
+        if (-not (Test-Path -LiteralPath $k)) {
+            $stat.Missing++
+            $items.Add([pscustomobject]@{ Path = $k; Issue = '路径已不存在' }) | Out-Null
+            continue
+        }
+        $issue = ''
+        $ini = Join-Path $k 'desktop.ini'
+        if (-not (Test-Path -LiteralPath $ini)) {
+            $issue = 'desktop.ini 丢失'
+            $stat.NoIni++
+        }
+        else {
+            $attr = (Get-Item -LiteralPath $ini -Force).Attributes
+            if (-not ($attr -band [System.IO.FileAttributes]::Hidden) -or -not ($attr -band [System.IO.FileAttributes]::System)) {
+                $issue = 'desktop.ini 属性被清'
+                $stat.BadAttr++
+            }
+        }
+        if ($e.source -eq 'ads') {
+            $now = Get-BJMeta -Folder $k
+            if ($now.source -ne 'ads') {
+                if (-not $issue) { $issue = '元数据流丢失' }
+                $stat.NoAds++
+            }
+        }
+        if ($issue) { $items.Add([pscustomobject]@{ Path = $k; Issue = $issue }) | Out-Null }
+        else { $stat.Ok++ }
+    }
+    $stat.Items = $items.ToArray()
+    return [pscustomobject]$stat
+}
+
+# ---------------------------------------------------------------- 标签管理
+
+function Get-BJTagColors {
+    $out = @{}
+    try {
+        $s = Get-BJSettings
+        if ($s.tagColors) {
+            foreach ($p in $s.tagColors.PSObject.Properties) { $out[$p.Name] = [string]$p.Value }
+        }
+    }
+    catch { }
+    return $out
+}
+
+function Set-BJTagColor {
+    param([Parameter(Mandatory)][string]$Tag, [string]$Color = '')
+    $colors = Get-BJTagColors
+    if ($Color) { $colors[$Tag] = $Color } elseif ($colors.ContainsKey($Tag)) { $colors.Remove($Tag) }
+    $s = Get-BJSettings
+    if ($s.PSObject.Properties['tagColors']) { $s.tagColors = $colors }
+    else { $s | Add-Member -NotePropertyName tagColors -NotePropertyValue $colors }
+    Save-BJSettings -Settings $s
+}
+
+function Get-BJTagStats {
+    <#  标签清单：名字 + 出现次数 + 颜色  #>
+    $map = Get-BJIndexMap
+    $colors = Get-BJTagColors
+    $agg = @{}
+    foreach ($k in $map.Keys) {
+        foreach ($t in @($map[$k].tags)) {
+            if (-not $t) { continue }
+            if ($agg.ContainsKey($t)) { $agg[$t]++ } else { $agg[$t] = 1 }
+        }
+    }
+    $list = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($t in ($agg.Keys | Sort-Object)) {
+        $list.Add([pscustomobject]@{
+                Tag   = $t
+                Count = $agg[$t]
+                Color = $(if ($colors.ContainsKey($t)) { $colors[$t] } else { '' })
+            }) | Out-Null
+    }
+    return $list.ToArray()
+}
+
+function Rename-BJTag {
+    <#  全局重命名/合并标签：逐个文件夹重写元数据与索引  #>
+    param([Parameter(Mandatory)][string]$Old, [Parameter(Mandatory)][string]$New)
+    $Old = $Old.Trim()
+    $New = $New.Trim()
+    if (-not $Old -or -not $New -or $Old -eq $New) { return 0 }
+    $map = Get-BJIndexMap
+    $changed = 0
+    foreach ($k in @($map.Keys)) {
+        if (-not (Test-Path -LiteralPath $k)) { continue }
+        $meta = Get-BJMeta -Folder $k
+        if (-not (@($meta.tags) -contains $Old)) { continue }
+        $newTags = @()
+        foreach ($t in @($meta.tags)) {
+            $v = if ($t -eq $Old) { $New } else { $t }
+            if ($newTags -notcontains $v) { $newTags += $v }
+        }
+        Set-BJFolderNote -Folder $k -Note $meta.note -Tags $newTags | Out-Null
+        $changed++
+    }
+    $colors = Get-BJTagColors
+    if ($colors.ContainsKey($Old)) {
+        $c = $colors[$Old]
+        $colors.Remove($Old)
+        if (-not $colors.ContainsKey($New)) { $colors[$New] = $c }
+        $s = Get-BJSettings
+        if ($s.PSObject.Properties['tagColors']) { $s.tagColors = $colors }
+        else { $s | Add-Member -NotePropertyName tagColors -NotePropertyValue $colors }
+        Save-BJSettings -Settings $s
+    }
+    return $changed
+}
+
+function Remove-BJTag {
+    param([Parameter(Mandatory)][string]$Tag)
+    $Tag = $Tag.Trim()
+    if (-not $Tag) { return 0 }
+    $map = Get-BJIndexMap
+    $changed = 0
+    foreach ($k in @($map.Keys)) {
+        if (-not (Test-Path -LiteralPath $k)) { continue }
+        $meta = Get-BJMeta -Folder $k
+        if (-not (@($meta.tags) -contains $Tag)) { continue }
+        $keep = @(@($meta.tags) | Where-Object { $_ -and $_ -ne $Tag })
+        Set-BJFolderNote -Folder $k -Note $meta.note -Tags $keep | Out-Null
+        $changed++
+    }
+    $colors = Get-BJTagColors
+    if ($colors.ContainsKey($Tag)) {
+        $colors.Remove($Tag)
+        $s = Get-BJSettings
+        if ($s.PSObject.Properties['tagColors']) { $s.tagColors = $colors }
+        else { $s | Add-Member -NotePropertyName tagColors -NotePropertyValue $colors }
+        Save-BJSettings -Settings $s
+    }
+    return $changed
 }
 
 # ---------------------------------------------------------------- 主操作
@@ -384,7 +675,8 @@ function Import-BJTree {
     <#  扫描目录树：接管已有的 desktop.ini 备注，并把搬过家/改过名的文件夹重新挂回索引  #>
     param(
         [Parameter(Mandatory)][string]$Root,
-        [int]$Depth = 3
+        [int]$Depth = 3,
+        [scriptblock]$OnProgress
     )
     if (-not (Test-Path -LiteralPath $Root)) { throw "目录不存在: $Root" }
     $rootItem = Get-Item -LiteralPath $Root -Force
@@ -399,6 +691,7 @@ function Import-BJTree {
         $cur = $stack[$stack.Count - 1]
         $stack.RemoveAt($stack.Count - 1)
         $seen++
+        if ($OnProgress -and ($seen % 200 -eq 0)) { & $OnProgress $seen }
         $meta = Get-BJMeta -Folder $cur.Path
         if ($meta.note -or @($meta.tags).Count -gt 0) {
             if ($meta.source -eq 'desktop.ini') {
@@ -430,6 +723,18 @@ function Import-BJTree {
         }
     }
     if ($dirty) { Save-BJIndexMap -Map $map }
+
+    # 记下扫描根，供实时监听和下次增量校验使用
+    try {
+        $s = Get-BJSettings
+        $roots = @(@($s.indexRoots) | Where-Object { $_ })
+        $rootPath = $rootItem.FullName.TrimEnd('\')
+        if ($roots -notcontains $rootPath) { $roots += $rootPath }
+        $s.indexRoots = $roots
+        Save-BJSettings -Settings $s
+    }
+    catch { }
+
     return [pscustomobject]@{ Scanned = $seen; Imported = $imported }
 }
 
@@ -457,4 +762,5 @@ function Remove-BJNote {
 Export-ModuleMember -Function Initialize-BJ, Get-BJSettings, Save-BJSettings,
 Set-BJDesktopIni, Set-BJFolderNote, Remove-BJNote, Get-BJMeta, Repair-BJFolder,
 Repair-BJAll, Import-BJTree, Search-BJIndex, Export-BJCSV, Get-BJIndexMap,
-Remove-BJIndexEntry, Update-BJIndexEntry
+Remove-BJIndexEntry, Update-BJIndexEntry, Test-BJIndexHealth, Get-BJPinyinInitials,
+Get-BJTagStats, Get-BJTagColors, Set-BJTagColor, Rename-BJTag, Remove-BJTag
