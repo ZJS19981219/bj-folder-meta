@@ -3,6 +3,9 @@
 $ErrorActionPreference = 'Stop'
 $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $root = Split-Path -Parent $here
+# 数据目录隔离：自检用自己的索引，绕不碰 user 的真实 data\index.json
+$env:BJ_DATA_DIR = Join-Path $here '_data'
+if (Test-Path $env:BJ_DATA_DIR) { Remove-Item $env:BJ_DATA_DIR -Recurse -Force }
 Import-Module (Join-Path $root 'lib\BJCore.psm1') -Force
 Initialize-BJ
 
@@ -86,6 +89,42 @@ Write-Host "`n== 7. 删除备注 =="
 Remove-BJNote -Folder $legacy
 Check 'ADS 已清除' ((Get-BJMeta -Folder $legacy).source -eq 'none')
 Check '索引已移除' (@(Search-BJIndex -Query 'Blender').Count -eq 0)
+
+Write-Host "`n== 8. 布尔检索 / 通配 / 拼音首字母 =="
+$both = @(Search-BJIndex -Query '#设计 #绿色版' | Where-Object { $_.Path -like '*_work*' })
+Check 'AND（空格即且）' ($both.Count -ge 1)
+$ex = @(Search-BJIndex -Query '#绿色版 -设计' | Where-Object { $_.Path -like '*_work*' })
+Check 'NOT / - 排除' ($ex.Count -eq 0)
+$orA = Join-Path $work 'Gamma_Alpha'
+$orB = Join-Path $work 'Delta_Beta'
+New-Item -ItemType Directory -Path $orA, $orB -Force | Out-Null
+Set-BJFolderNote -Folder $orA -Note '布尔测试一' -Tags @('布尔A') | Out-Null
+Set-BJFolderNote -Folder $orB -Note '布尔测试二' -Tags @('布尔B') | Out-Null
+$or = @(Search-BJIndex -Query '#布尔A OR #布尔B' | Where-Object { $_.Path -like '*_work*' })
+Check 'OR 命中多条' ($or.Count -ge 2)
+$wild = @(Search-BJIndex -Query 'Photo*Portable' | Where-Object { $_.Path -like '*_work*' })
+Check '通配符 *' ($wild.Count -ge 1)
+$py = @(Search-BJIndex -Query 'xtzl' | Where-Object { $_.Path -like '*_work*' })
+Check '拼音首字母 xtzl 命中“修图主力”' ($py.Count -ge 1)
+Check '拼音表可加载' ((Get-BJPinyinInitials -Text '修图主力') -eq 'xtzl')
+$miss = @(Search-BJIndex -Query 'is:missing' | Where-Object { $_.Path -like '*_work*' })
+Check 'is:missing 不误报' ($miss.Count -eq 0)
+
+Write-Host "`n== 9. 索引健康校验 =="
+$health = Test-BJIndexHealth
+Check '健康校验可运行' ($health.Total -ge 1)
+Check '临时目录条目全部正常' (@($health.Items | Where-Object { $_.Path -like '*_work*' }).Count -eq 0)
+
+Write-Host "`n== 10. 标签管理 =="
+$stat1 = @(Get-BJTagStats | Where-Object { $_.Tag -eq '绿色版' })
+Check '标签统计含“绿色版”' ($stat1.Count -ge 1)
+$nRename = Rename-BJTag -Old '绿色版' -New '便携版'
+Check '重命名标签影响 >=1 个文件夹' ($nRename -ge 1)
+Check '重命名后元数据已更新' (@((Get-BJMeta -Folder $folder).tags) -contains '便携版')
+$nDel = Remove-BJTag -Tag '便携版'
+Check '删除标签生效' (-not (@((Get-BJMeta -Folder $folder).tags) -contains '便携版'))
+Set-BJTagColor -Tag '设计' -Color '#E06C75'
+Check '标签颜色已保存' ((Get-BJTagColors)['设计'] -eq '#E06C75')
 
 Write-Host ''
 if ($fails.Count -eq 0) {
