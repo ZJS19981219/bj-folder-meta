@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
     BJCore.psm1  —  BJ 文件夹备注工坊核心模块
     设计要点：
