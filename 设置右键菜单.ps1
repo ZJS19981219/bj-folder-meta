@@ -1,4 +1,4 @@
-# 安装/卸载 资源管理器右键菜单（只写 HKCU，不需要管理员）
+﻿# 安装/卸载 资源管理器右键菜单（只写 HKCU，不需要管理员）
 param([switch]$Uninstall)
 
 $ErrorActionPreference = 'Stop'
