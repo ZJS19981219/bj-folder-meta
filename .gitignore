@@ -1,0 +1,14 @@
+# 运行时数据（含本机路径，不入库）
+data/*.json
+data/*.bak
+
+# 自检/演示临时目录
+tests/_work/
+tests/Demo_*/
+*.log
+
+# 系统与编辑器
+Thumbs.db
+desktop.ini.bak
+.vscode/
+.idea/
