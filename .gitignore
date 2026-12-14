@@ -1,10 +1,16 @@
 # 运行时数据（含本机路径，不入库）
 data/*.json
 data/*.bak
+data/index.lock
 
 # 自检/演示临时目录
 tests/_work/
+tests/_data/
 tests/Demo_*/
+tests/界面*.png
+
+# 本地生成的拼音表（由 tools\make-pinyin-table.ps1 生成 / Release 打包时附带）
+lib/pinyin-initials.txt
 *.log
 
 # 系统与编辑器

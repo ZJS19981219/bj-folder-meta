@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  selftest:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [ powershell, pwsh ]
+    name: selftest (${{ matrix.shell }})
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 生成拼音首字母表
+        shell: pwsh
+        run: ./tools/make-pinyin-table.ps1
+
+      - name: 运行自检（37 项）
+        shell: ${{ matrix.shell }}
+        run: ./tests/selftest.ps1

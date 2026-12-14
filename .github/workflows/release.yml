@@ -1,0 +1,37 @@
+name: Release
+
+on:
+  push:
+    tags: [ 'v*' ]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 生成拼音首字母表（随包分发）
+        shell: pwsh
+        run: ./tools/make-pinyin-table.ps1
+
+      - name: 打包便携版 zip
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $stage = "dist/BJFolderMeta-$tag"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item BJ.cmd, BJFolderMeta.ps1, README.md, LICENSE -Destination $stage
+          Copy-Item lib -Destination $stage -Recurse
+          Copy-Item tests -Destination $stage -Recurse
+          New-Item -ItemType Directory -Path "$stage/data" -Force | Out-Null
+          Remove-Item "$stage/tests/_work", "$stage/tests/_data" -Recurse -Force -ErrorAction SilentlyContinue
+          Compress-Archive -Path $stage -DestinationPath "dist/BJFolderMeta-$tag.zip" -Force
+
+      - name: 发布
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true
