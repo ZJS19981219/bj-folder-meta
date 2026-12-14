@@ -8,12 +8,8 @@ on:
 
 jobs:
   selftest:
+    name: selftest (PS 5.1 + PS 7)
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shell: [ powershell, pwsh ]
-    name: selftest (${{ matrix.shell }})
     steps:
       - uses: actions/checkout@v4
 
@@ -21,6 +17,10 @@ jobs:
         shell: pwsh
         run: ./tools/make-pinyin-table.ps1
 
-      - name: 运行自检（37 项）
-        shell: ${{ matrix.shell }}
+      - name: 自检 · PowerShell 7
+        shell: pwsh
+        run: ./tests/selftest.ps1
+
+      - name: 自检 · Windows PowerShell 5.1
+        shell: powershell
         run: ./tests/selftest.ps1
