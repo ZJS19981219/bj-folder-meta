@@ -17,6 +17,7 @@ param(
     [switch]$ShowList,            # 命令行：列出全部
     [string]$Export,              # 命令行：导出 CSV 路径
     [switch]$Remove,              # 命令行：删除备注
+    [switch]$Validate,            # 命令行：校验索引与磁盘是否一致
     [switch]$Quick,               # 右键菜单：弹小框直接改备注
     [switch]$Gui                  # 强制打开界面
 )
@@ -51,7 +52,7 @@ if ($Quick -and $Set) {
 $isCli = $PSBoundParameters.ContainsKey('Set') -or $PSBoundParameters.ContainsKey('Search') -or
          $PSBoundParameters.ContainsKey('Scan') -or $PSBoundParameters.ContainsKey('Repair') -or
          $PSBoundParameters.ContainsKey('ShowList') -or $PSBoundParameters.ContainsKey('Export') -or
-         $PSBoundParameters.ContainsKey('Remove')
+         $PSBoundParameters.ContainsKey('Remove') -or $PSBoundParameters.ContainsKey('Validate')
 
 if ($isCli -and -not $Gui) {
     if ($PSBoundParameters.ContainsKey('Set')) {
@@ -95,6 +96,12 @@ if ($isCli -and -not $Gui) {
             Write-Host ("共 {0} 条" -f @($rows).Count) -ForegroundColor Cyan
         }
     }
+    if ($Validate) {
+        $h = Test-BJIndexHealth
+        Write-Host ("索引 {0} 条：正常 {1}，路径失效 {2}，备注文件丢失 {3}，属性被清 {4}，元数据流丢失 {5}" -f `
+                $h.Total, $h.Ok, $h.Missing, $h.NoIni, $h.BadAttr, $h.NoAds) -ForegroundColor Green
+        if (@($h.Items).Count -gt 0) { $h.Items | Format-Table -AutoSize -Wrap }
+    }
     return
 }
 
@@ -105,7 +112,7 @@ Add-Type -AssemblyName Microsoft.VisualBasic
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'BJ 文件夹备注工坊  v1.0'
+$form.Text = 'BJ 文件夹备注工坊  v1.1'
 $form.ClientSize = New-Object System.Drawing.Size(1100, 680)
 $form.StartPosition = 'CenterScreen'
 $form.MinimumSize = New-Object System.Drawing.Size(940, 600)
@@ -123,9 +130,11 @@ $miExport = New-Object System.Windows.Forms.ToolStripMenuItem('导出 CSV…')
 $miExit = New-Object System.Windows.Forms.ToolStripMenuItem('退出')
 $miRepair = New-Object System.Windows.Forms.ToolStripMenuItem('一键修复全部（属性 / 解封 / 回写）')
 $miClean = New-Object System.Windows.Forms.ToolStripMenuItem('清理失效条目')
+$miHealth = New-Object System.Windows.Forms.ToolStripMenuItem('校验索引（失效 / 断链）…')
+$miTagMgr = New-Object System.Windows.Forms.ToolStripMenuItem('标签管理器…')
 $miAbout = New-Object System.Windows.Forms.ToolStripMenuItem('关于')
 [void]$mFile.DropDownItems.AddRange(@($miAdd, $miScan, $miExport, (New-Object System.Windows.Forms.ToolStripSeparator), $miExit))
-[void]$mOp.DropDownItems.AddRange(@($miRepair, $miClean))
+[void]$mOp.DropDownItems.AddRange(@($miRepair, $miClean, (New-Object System.Windows.Forms.ToolStripSeparator), $miHealth, $miTagMgr))
 [void]$mHelp.DropDownItems.Add($miAbout)
 [void]$menu.Items.AddRange(@($mFile, $mOp, $mHelp))
 $form.MainMenuStrip = $menu
@@ -135,7 +144,7 @@ $bar = New-Object System.Windows.Forms.ToolStrip
 $bar.GripStyle = 'Hidden'
 $txtSearch = New-Object System.Windows.Forms.ToolStripTextBox
 $txtSearch.Width = 300
-$txtSearch.ToolTipText = '搜备注、标签、文件夹名；用 #标签 只搜标签'
+$txtSearch.ToolTipText = '支持 #标签、空格=且、OR、-排除、* 通配、is:missing、拼音首字母（xt→修图）'
 $btnSearch = New-Object System.Windows.Forms.ToolStripButton('搜索')
 $btnAll = New-Object System.Windows.Forms.ToolStripButton('显示全部')
 $lblTip = New-Object System.Windows.Forms.ToolStripLabel('可多选后批量打标签')
@@ -285,6 +294,123 @@ function Get-SelectedPaths {
     return $paths
 }
 
+function Refresh-TagAutocomplete {
+    try {
+        $src = New-Object System.Windows.Forms.AutoCompleteStringCollection
+        foreach ($t in (Get-BJTagStats)) { [void]$src.Add([string]$t.Tag) }
+        $txtTags.AutoCompleteCustomSource = $src
+        $txtTags.AutoCompleteMode = 'SuggestAppend'
+        $txtTags.AutoCompleteSource = 'CustomSource'
+    }
+    catch { }
+}
+
+function Show-BJTagManager {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = '标签管理器'
+    $dlg.ClientSize = New-Object System.Drawing.Size(580, 430)
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.Font = $form.Font
+    $dlg.MinimizeBox = $false
+    $dlg.ShowInTaskbar = $false
+
+    $lv = New-Object System.Windows.Forms.ListView
+    $lv.Dock = 'Fill'
+    $lv.View = 'Details'
+    $lv.FullRowSelect = $true
+    $lv.MultiSelect = $false
+    [void]$lv.Columns.Add('标签', 250)
+    [void]$lv.Columns.Add('数量', 70)
+    [void]$lv.Columns.Add('颜色', 90)
+
+    $bar = New-Object System.Windows.Forms.Panel
+    $bar.Dock = 'Bottom'
+    $bar.Height = 48
+
+    $bRename = New-Object System.Windows.Forms.Button
+    $bRename.Text = '重命名 / 合并…'
+    $bRename.Location = New-Object System.Drawing.Point(0, 8)
+    $bRename.Size = New-Object System.Drawing.Size(128, 32)
+
+    $bDel = New-Object System.Windows.Forms.Button
+    $bDel.Text = '删除标签'
+    $bDel.Location = New-Object System.Drawing.Point(136, 8)
+    $bDel.Size = New-Object System.Drawing.Size(96, 32)
+
+    $bColor = New-Object System.Windows.Forms.Button
+    $bColor.Text = '设置颜色…'
+    $bColor.Location = New-Object System.Drawing.Point(240, 8)
+    $bColor.Size = New-Object System.Drawing.Size(96, 32)
+
+    $bClose = New-Object System.Windows.Forms.Button
+    $bClose.Text = '关闭'
+    $bClose.Location = New-Object System.Drawing.Point(344, 8)
+    $bClose.Size = New-Object System.Drawing.Size(76, 32)
+    [void]$bar.Controls.AddRange(@($bRename, $bDel, $bColor, $bClose))
+
+    [void]$dlg.Controls.Add($lv)
+    [void]$dlg.Controls.Add($bar)
+
+    $fillTags = {
+        $lv.BeginUpdate()
+        $lv.Items.Clear()
+        foreach ($t in (Get-BJTagStats)) {
+            $it = New-Object System.Windows.Forms.ListViewItem([string]$t.Tag)
+            [void]$it.SubItems.Add([string]$t.Count)
+            [void]$it.SubItems.Add([string]$t.Color)
+            if ($t.Color) { try { $it.ForeColor = [System.Drawing.ColorTranslator]::FromHtml([string]$t.Color) } catch { } }
+            $it.Tag = [string]$t.Tag
+            [void]$lv.Items.Add($it)
+        }
+        $lv.EndUpdate()
+        Refresh-TagAutocomplete
+    }
+    & $fillTags
+
+    $pickTag = {
+        if ($lv.SelectedItems.Count -eq 0) { return '' }
+        return [string]$lv.SelectedItems[0].Tag
+    }
+
+    $bClose.add_Click({ $dlg.Close() })
+
+    $bRename.add_Click({
+        $old = & $pickTag
+        if (-not $old) { [void][System.Windows.Forms.MessageBox]::Show('请先选中一个标签', '提示'); return }
+        $new = [Microsoft.VisualBasic.Interaction]::InputBox("把「$old」重命名为（填一个已存在的标签名 = 合并）：", '重命名标签', $old)
+        if (-not $new -or $new.Trim() -eq $old) { return }
+        $n = Rename-BJTag -Old $old -New $new.Trim()
+        & $fillTags
+        Refresh-List
+        [void][System.Windows.Forms.MessageBox]::Show("已更新 $n 个文件夹", '完成')
+    })
+
+    $bDel.add_Click({
+        $old = & $pickTag
+        if (-not $old) { return }
+        if ([System.Windows.Forms.MessageBox]::Show("从所有文件夹里删掉标签「$old」？", '确认', 'YesNo') -ne 'Yes') { return }
+        $n = Remove-BJTag -Tag $old
+        & $fillTags
+        Refresh-List
+        [void][System.Windows.Forms.MessageBox]::Show("已更新 $n 个文件夹", '完成')
+    })
+
+    $bColor.add_Click({
+        $old = & $pickTag
+        if (-not $old) { return }
+        $cd = New-Object System.Windows.Forms.ColorDialog
+        $cd.FullOpen = $true
+        if ($cd.ShowDialog() -eq 'OK') {
+            $hex = '#' + $cd.Color.R.ToString('X2') + $cd.Color.G.ToString('X2') + $cd.Color.B.ToString('X2')
+            Set-BJTagColor -Tag $old -Color $hex
+            & $fillTags
+            Refresh-List
+        }
+    })
+
+    [void]$dlg.ShowDialog($form)
+}
+
 function Load-Editor {
     $sel = @($list.SelectedItems)
     if ($sel.Count -eq 0) {
@@ -417,8 +543,14 @@ $miScan.add_Click({
             $d = [Microsoft.VisualBasic.Interaction]::InputBox('扫描深度（1 = 只看直接子文件夹）', '接管已有备注', '3')
             $depthVal = 3
             [void][int]::TryParse($d, [ref]$depthVal)
-            $r = Import-BJTree -Root $dlg.SelectedPath -Depth $depthVal
+            $r = Import-BJTree -Root $dlg.SelectedPath -Depth $depthVal -OnProgress {
+                param($seen)
+                $statusLabel.Text = "正在扫描… 已看 $seen 个文件夹"
+                [System.Windows.Forms.Application]::DoEvents()
+            }
+            Update-Status ("扫描 $($r.Scanned) 个，接管 $($r.Imported) 条")
             Refresh-List
+            Refresh-TagAutocomplete
             [void][System.Windows.Forms.MessageBox]::Show("扫描 $($r.Scanned) 个文件夹，接管 $($r.Imported) 条备注", '完成')
         }
     })
@@ -438,6 +570,26 @@ $miClean.add_Click({
         }
     })
 
+$miHealth.add_Click({
+        $statusLabel.Text = '正在校验索引…'
+        [System.Windows.Forms.Application]::DoEvents()
+        $h = Test-BJIndexHealth
+        $msg = "索引共 $($h.Total) 条`r`n`r`n正常 $($h.Ok)`r`n路径失效 $($h.Missing)`r`n备注文件丢失 $($h.NoIni)`r`n属性被清 $($h.BadAttr)`r`n元数据流丢失 $($h.NoAds)"
+        if (@($h.Items).Count -eq 0) {
+            [void][System.Windows.Forms.MessageBox]::Show($msg, '校验完成：全部正常')
+            Update-Status '索引校验通过'
+            return
+        }
+        if ([System.Windows.Forms.MessageBox]::Show($msg + "`r`n`r`n现在执行「一键修复全部」？", '校验完成', 'YesNo') -eq 'Yes') {
+            $miRepair.PerformClick()
+        }
+    })
+
+$miTagMgr.add_Click({
+        try { Show-BJTagManager } catch { [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '标签管理器出错') }
+        Refresh-TagAutocomplete
+    })
+
 $miExport.add_Click({
         $dlg = New-Object System.Windows.Forms.SaveFileDialog
         $dlg.Filter = 'CSV 文件|*.csv'
@@ -450,16 +602,19 @@ $miExport.add_Click({
 
 $miAbout.add_Click({
         $msg = @"
-BJ 文件夹备注工坊 v1.0
+BJ 文件夹备注工坊 v1.1
 
 三个老问题的解法：
 1) 原方案只有一个文本字段、没有标签和搜索
-   → 这里备注 + 多标签 + 全局搜索（#标签）
+   → 备注 + 多标签 + 布尔检索 + 拼音首字母（xt → 修图）
 2) 移动 / 压缩 / 网盘同步后备注失效
    → 备注同时写进 NTFS 数据流 BJ.meta，随文件夹走；
      一键修复可补回 Hidden+System 属性、解封 MotW 拦截
 3) 不能批量
    → 多选批量打标签、整树扫描接管旧备注、CSV 导出
+     标签管理器可全局重命名 / 合并 / 配色
+
+还加了：索引文件锁（多开不互相覆盖）、校验索引（失效/断链）、切回窗口自动刷新
 
 原生显示：desktop.ini 的 InfoTip
 → 资源管理器悬停提示 + “备注”列
@@ -470,6 +625,14 @@ BJ 文件夹备注工坊 v1.0
 
 $miExit.add_Click({ $form.Close() })
 
+# 从资源管理器切回窗口时自动刷新（文件夹可能刚被改名/移动）
+$script:LastActivate = Get-Date
+$form.add_Activated({
+        if (((Get-Date) - $script:LastActivate).TotalSeconds -lt 3) { return }
+        $script:LastActivate = Get-Date
+        try { Refresh-List } catch { }
+    })
+
 $form.add_Shown({
         try {
             $split.Panel1MinSize = 320
@@ -479,6 +642,14 @@ $form.add_Shown({
         catch { }
         Resize-Columns
         Refresh-List
+        Refresh-TagAutocomplete
+        try {
+            $h = Test-BJIndexHealth
+            if (@($h.Items).Count -gt 0) {
+                Update-Status ("索引有 {0} 项待修复（菜单：操作 → 校验索引）" -f @($h.Items).Count)
+            }
+        }
+        catch { }
         if ($Set -and (Test-Path -LiteralPath $Set)) {
             $script:CurrentFilter = ''
             $txtSearch.Text = ''
