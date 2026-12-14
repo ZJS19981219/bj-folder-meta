@@ -3,7 +3,7 @@
 $ErrorActionPreference = 'Stop'
 $here = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $root = Split-Path -Parent $here
-# 数据目录隔离：自检用自己的索引，绕不碰 user 的真实 data\index.json
+# 数据目录隔离：自检用自己的索引，绝不碰 user 的真实 data\index.json
 $env:BJ_DATA_DIR = Join-Path $here '_data'
 if (Test-Path $env:BJ_DATA_DIR) { Remove-Item $env:BJ_DATA_DIR -Recurse -Force }
 Import-Module (Join-Path $root 'lib\BJCore.psm1') -Force
